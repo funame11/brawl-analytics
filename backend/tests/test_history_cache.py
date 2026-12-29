@@ -351,3 +351,31 @@ def test_day_page_rpc_paginates_and_retries_transient_statement_timeout(tmp_path
     # 3 pages (2 + 2 + 0) plus 1 retried timeout = 4 RPC calls, zero fallback table reads.
     assert rpc_calls == 4
     assert not any(r.url.path.endswith('/match_raw_history') for r in source.requests)
+
+
+def test_checkpoint_persists_verified_days_on_interruption(tmp_path):
+    rows = [observation(i, days=i + 1) for i in range(4)]
+    source = Source(rows, use_day_page_rpc=True)
+    cutoff = NOW - timedelta(days=60)
+    rpc_calls = 0
+
+    def flaky_handler(request):
+        nonlocal rpc_calls
+        if request.url.path.endswith('/rpc/analytics_history_day_page'):
+            rpc_calls += 1
+            if rpc_calls == 3:
+                raise RuntimeError('simulated mid-refresh interruption')
+        return source.handler(request)
+
+    with SyncPostgrestClient('https://example.test/rest/v1',
+                            http_client=httpx.Client(transport=httpx.MockTransport(flaky_handler))) as db:
+        with pytest.raises(RuntimeError, match='simulated mid-refresh interruption'):
+            cache(tmp_path).fetch(db, cutoff)
+
+    # First two verified days must already be checkpointed on disk; second run fetches only remaining 2 days.
+    source.requests.clear()
+    with source.client() as db:
+        actual = cache(tmp_path).fetch(db, cutoff)
+    assert actual == source.expected(cutoff)
+    day_rpc_requests = [r for r in source.requests if r.url.path.endswith('/rpc/analytics_history_day_page')]
+    assert len(day_rpc_requests) == 2

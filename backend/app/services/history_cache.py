@@ -21,6 +21,8 @@ ANALYTICS_DAY_PAGE_COLUMNS = (
     'allies,opponents,match_type,battle_uid'
 )
 _TIMEOUT_RETRY_DELAYS = (1.0, 2.0)
+_CHECKPOINT_EVERY_DAYS = 5
+_CHECKPOINT_INTERVAL_SECONDS = 60.0
 
 
 def _utc(value):
@@ -180,6 +182,28 @@ class HistoryCache:
             seen_cursors.add(cursor)
             last_cursor = cursor
 
+    def _checkpoint_verified(self, client, first_day, saved, downloaded):
+        """Persist newly downloaded days whose manifest revision is still unchanged."""
+        if not downloaded:
+            return False
+        try:
+            current = self._manifest(client, first_day)
+        except Exception:
+            return False
+        merged = dict(saved)
+        updated = 0
+        for day, entry in downloaded.items():
+            if current.get(day) == entry['revision']:
+                merged[day] = entry
+                updated += 1
+        if updated == 0:
+            return False
+        self._save(merged)
+        saved.clear()
+        saved.update(merged)
+        logger.info('Checkpointed %s verified history day partitions', updated)
+        return True
+
     def fetch(self, client, threshold):
         """Refresh changed days, verify revisions, then apply the exact 60-day cutoff."""
         saved = self._load()
@@ -187,14 +211,34 @@ class HistoryCache:
         # Verify before any raw reads. A missing migration is handled by the caller.
         manifest = self._manifest(client, first_day)
         fetched = 0
-        for _ in range(3):
+        for attempt in range(3):
+            stale_days = [
+                day for day, revision in sorted(manifest.items())
+                if saved.get(day) is None or saved[day]['revision'] != revision
+            ]
+            if attempt == 0:
+                logger.info('Refreshing %s of %s history day partitions',
+                            len(stale_days), len(manifest))
             candidate = {}
-            for day, revision in sorted(manifest.items()):
-                entry = saved.get(day)
-                if entry is None or entry['revision'] != revision:
-                    entry = {'revision': revision, 'rows': self._read_day(client, day)}
-                    fetched += len(entry['rows'])
-                candidate[day] = entry
+            downloaded = {}
+            last_checkpoint = time_module.monotonic()
+            try:
+                for day, revision in sorted(manifest.items()):
+                    entry = saved.get(day)
+                    if entry is None or entry['revision'] != revision:
+                        entry = {'revision': revision, 'rows': self._read_day(client, day)}
+                        fetched += len(entry['rows'])
+                        downloaded[day] = entry
+                        now = time_module.monotonic()
+                        if (len(downloaded) >= _CHECKPOINT_EVERY_DAYS
+                                or (now - last_checkpoint) >= _CHECKPOINT_INTERVAL_SECONDS):
+                            if self._checkpoint_verified(client, first_day, saved, downloaded):
+                                downloaded.clear()
+                                last_checkpoint = now
+                    candidate[day] = entry
+            except BaseException:
+                self._checkpoint_verified(client, first_day, saved, downloaded)
+                raise
             after = self._manifest(client, first_day)
             if after == manifest:
                 self._save(candidate)
