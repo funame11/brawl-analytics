@@ -288,9 +288,14 @@ def test_issue_17_auto_sync_stops_on_rate_limit_without_penalizing_players(monke
 def test_issue_17_history_cache_accepts_db_collation_order():
     cache = history_cache.HistoryCache(Path("dummy"), "secret", "proj", "match_id,match_at", page_size=2)
     pages = iter([
-        SimpleNamespace(data=[{"match_id": "2PP_20261201"}, {"match_id": "2PP_20261202"}]),
+        SimpleNamespace(data=[
+            {"match_id": "2PP_20261201", "match_at": "2026-12-01T12:00:00"},
+            {"match_id": "2PP_20261202", "match_at": "2026-12-01T12:00:00"},
+        ]),
         # Postgres en_US.UTF-8 can sort '2PP9_...' after '2PP_...' even though ord('_') > ord('9')
-        SimpleNamespace(data=[{"match_id": "2PP9_20261201"}]),
+        SimpleNamespace(data=[
+            {"match_id": "2PP9_20261201", "match_at": "2026-12-01T12:00:00"},
+        ]),
     ])
     client_mock = Mock()
     query_mock = Mock()
@@ -298,12 +303,13 @@ def test_issue_17_history_cache_accepts_db_collation_order():
     query_mock.lt.return_value = query_mock
     query_mock.order.return_value = query_mock
     query_mock.limit.return_value = query_mock
-    query_mock.gt.return_value = query_mock
+    query_mock.or_.return_value = query_mock
     query_mock.execute.side_effect = lambda: next(pages)
     client_mock.table.return_value.select.return_value = query_mock
 
     rows = cache._read_day(client_mock, "2026-12-01")
     assert len(rows) == 3
+    query_mock.or_.assert_called_once_with('match_at.gt."2026-12-01T12:00:00",match_id.gt."2PP_20261202"')
 
 
 # --- Issue #19: recommender, statistics, player_analysis, brawler_pages ---

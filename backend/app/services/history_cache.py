@@ -22,6 +22,11 @@ def _utc(value):
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
+def _postgrest_quote(value: str) -> str:
+    escaped = str(value).replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 class HistoryChanged(RuntimeError):
     """Never publish input that changed while its partitions were being read."""
 
@@ -96,23 +101,31 @@ class HistoryCache:
     def _read_day(self, client, day):
         start = datetime.combine(date.fromisoformat(day), time(), timezone.utc)
         end = start + timedelta(days=1)
-        rows, last_id = [], None
-        seen_cursors: set[str] = set()
+        rows = []
+        last_cursor: tuple[str, str] | None = None
+        seen_cursors: set[tuple[str, str]] = set()
         while True:
+            lower_bound = last_cursor[0] if last_cursor is not None else start.isoformat()
             query = (client.table('match_raw_history').select(self.columns)
-                     .gte('match_at', start.isoformat()).lt('match_at', end.isoformat())
-                     .order('match_id').limit(self.page_size))
-            if last_id is not None:
-                query = query.gt('match_id', last_id)
+                     .gte('match_at', lower_bound).lt('match_at', end.isoformat())
+                     .order('match_at').order('match_id').limit(self.page_size))
+            if last_cursor is not None:
+                last_at, last_id = last_cursor
+                query = query.or_(
+                    f'match_at.gt.{_postgrest_quote(last_at)},'
+                    f'match_id.gt.{_postgrest_quote(last_id)}'
+                )
             page = execute_read(query).data
             rows.extend(page)
             if len(page) < self.page_size:
                 return rows
-            next_id = page[-1]['match_id']
-            if not next_id or next_id == last_id or next_id in seen_cursors:
+            next_at = page[-1].get('match_at')
+            next_id = page[-1].get('match_id')
+            cursor = (next_at, next_id)
+            if not next_at or not next_id or cursor == last_cursor or cursor in seen_cursors:
                 raise ValueError('History pagination did not advance')
-            seen_cursors.add(next_id)
-            last_id = next_id
+            seen_cursors.add(cursor)
+            last_cursor = cursor
 
     def fetch(self, client, threshold):
         """Refresh changed days, verify revisions, then apply the exact 60-day cutoff."""

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import re
 
 import httpx
 import pandas as pd
@@ -63,7 +64,24 @@ class Source:
             after = request.url.params.get('match_id')
             if after:
                 rows = [r for r in rows if r['match_id'] > after[3:]]
-            rows.sort(key=lambda r: r['match_id'])
+            or_filter = request.url.params.get('or')
+            if or_filter:
+                match = re.fullmatch(
+                    r'\(match_at\.gt\."((?:[^"\\]|\\.)*)",match_id\.gt\."((?:[^"\\]|\\.)*)"\)',
+                    or_filter,
+                )
+                assert match, f'Unexpected or filter: {or_filter}'
+                last_at = match.group(1).replace('\\"', '"').replace('\\\\', '\\')
+                last_id = match.group(2).replace('\\"', '"').replace('\\\\', '\\')
+                rows = [
+                    r for r in rows
+                    if _utc(r['match_at']) > _utc(last_at) or r['match_id'] > last_id
+                ]
+            order = request.url.params.get('order', 'match_id.asc')
+            if order.startswith('match_at.'):
+                rows.sort(key=lambda r: (_utc(r['match_at']), r['match_id']))
+            else:
+                rows.sort(key=lambda r: r['match_id'])
             offset = int(request.url.params.get('offset', '0'))
             limit = int(request.url.params.get('limit', '1000'))
             data = rows[offset:offset + limit]
@@ -142,12 +160,26 @@ def test_midday_cutoff_expires_cached_rows_without_redownload(tmp_path):
 
 
 def test_keyset_pagination_does_not_lose_last_page(tmp_path):
-    source = Source([observation(i) for i in range(5)])
+    base = NOW - timedelta(days=1)
+    # Mix identical timestamps (across page boundary) and distinct timestamps.
+    rows = [
+        observation(0, match_at=(base - timedelta(minutes=2)).isoformat()),
+        observation(1, match_at=(base - timedelta(minutes=1)).isoformat()),
+        observation(2, match_at=(base - timedelta(minutes=1)).isoformat()),
+        observation(3, match_at=(base - timedelta(minutes=1)).isoformat()),
+        observation(4, match_at=base.isoformat()),
+    ]
+    source = Source(rows)
     with source.client() as db:
         actual = cache(tmp_path, page_size=2).fetch(db, NOW - timedelta(days=60))
     assert actual == source.rows
     requests = [r for r in source.requests if '/rpc/' not in r.url.path]
-    assert [r.url.params.get('match_id') for r in requests] == [None, 'gt.00001', 'gt.00003']
+    assert [r.url.params.get('order') for r in requests] == ['match_at.asc,match_id.asc'] * 3
+    assert requests[0].url.params.get('or') is None
+    assert requests[1].url.params.get('or') == f'(match_at.gt."{rows[1]["match_at"]}",match_id.gt."00001")'
+    assert f'gte.{rows[1]["match_at"]}' in requests[1].url.params.get_list('match_at')
+    assert requests[2].url.params.get('or') == f'(match_at.gt."{rows[3]["match_at"]}",match_id.gt."00003")'
+    assert f'gte.{rows[3]["match_at"]}' in requests[2].url.params.get_list('match_at')
 
 
 @pytest.mark.parametrize('failure', ['corrupt', 'key', 'project', 'missing'])
