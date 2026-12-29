@@ -168,18 +168,22 @@ def test_issue_11_tag_validation_and_post_sync_and_club_errors(monkeypatch):
 # --- Issue #12, #13, #14, #15: workflows, cleanup_task, SQL migrations ---
 
 def test_issue_12_and_13_workflows_and_cleanup_task():
-    crawler = (REPO_ROOT / ".github" / "workflows" / "crawler.yml").read_text(encoding="utf-8")
+    workflows_dir = REPO_ROOT / ".github" / "workflows"
+    assert not (workflows_dir / "weekly-calc.yml").exists()
+
+    crawler = (workflows_dir / "crawler.yml").read_text(encoding="utf-8")
     assert "timeout-minutes:" in crawler
-    assert '.name == "trigger-batch" and .conclusion == "success"' in crawler
-    assert '--max-time 15' in crawler and '|| echo "000"' in crawler
+    assert "daily_calc.py" not in crawler
+    assert "cadence:" not in crawler
+    assert "/api/cron/run-batch?sync=true" in crawler
 
-    db_cleanup = (REPO_ROOT / ".github" / "workflows" / "db-cleanup.yml").read_text(encoding="utf-8")
-    assert "cron: '30 4 * * *'" not in db_cleanup
+    db_cleanup = (workflows_dir / "db-cleanup.yml").read_text(encoding="utf-8")
+    assert "schedule:" not in db_cleanup
+    assert "workflow_dispatch:" in db_cleanup
     assert "timeout-minutes:" in db_cleanup
-    assert '--max-time 15' in db_cleanup and '|| echo "000"' in db_cleanup
 
-    for wf in ("daily-calc.yml", "weekly-calc.yml", "sync-brawler-catalog.yml"):
-        text = (REPO_ROOT / ".github" / "workflows" / wf).read_text(encoding="utf-8")
+    for wf in ("crawler.yml", "daily-calc.yml", "db-cleanup.yml", "sync-brawler-catalog.yml"):
+        text = (workflows_dir / wf).read_text(encoding="utf-8")
         assert "timeout-minutes:" in text
         # GitHub rejects the whole workflow file when an `if:` condition reads secrets.*
         assert not any(line.strip().startswith("if:") and "secrets." in line for line in text.splitlines()), wf

@@ -1,8 +1,8 @@
-name: Daily DB Cleanup
+name: Manual DB Cleanup
 
+# Scheduled daily cleanup runs inside Supabase Postgres via pg_cron
+# (job: brawl-daily-db-cleanup at 04:30 UTC). Keep this workflow for manual runs only.
 on:
-  schedule:
-    - cron: '0 5 * * *' # Daily at 14:00 JST (offset 30m from pg_cron at 04:30 UTC)
   workflow_dispatch:
 
 permissions:
@@ -15,28 +15,13 @@ concurrency:
 jobs:
   trigger-cleanup:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
-      - name: Phase 1 - Wake-up Ping
-        env:
-          RENDER_URL: ${{ secrets.RENDER_URL }}
-        run: |
-          echo "Waking up Render server at $RENDER_URL/ping"
-          for i in {1..6}; do
-            STATUS=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" "$RENDER_URL/ping" || echo "000")
-            if [ "$STATUS" -eq 200 ]; then
-              echo "Server is awake (200 OK)!"
-              break
-            fi
-            echo "Server returned $STATUS. Waiting 10 seconds... (Attempt $i/6)"
-            sleep 10
-          done
-          
-      - name: Phase 2 - Delete expired battles and verify completion
+      - name: Delete expired battles and verify completion
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          RESPONSE=$(curl --fail-with-body -sS --max-time 120 -X POST "$RENDER_URL/api/cron/db-cleanup" -H "cron-secret: $CRON_SECRET")
+          RESPONSE=$(curl --fail-with-body -sS --max-time 120 --retry 2 --retry-delay 5 -X POST "$RENDER_URL/api/cron/db-cleanup" -H "cron-secret: $CRON_SECRET")
           printf '%s' "$RESPONSE" | jq -e '{status, deleted_count, remaining_expired}'
           printf '%s' "$RESPONSE" | jq -e '.status == "completed" and .remaining_expired == 0' >/dev/null

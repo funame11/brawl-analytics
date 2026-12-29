@@ -1,12 +1,11 @@
-name: Data Crawler and Bulk Aggregation
+name: Data Crawler
 
 on:
   schedule:
-    - cron: '17,47 * * * *' # A second chance when GitHub drops a scheduled run
+    - cron: '17 */3 * * *' # Every 3 hours (8 runs/day)
   workflow_dispatch:
 
 permissions:
-  actions: read
   contents: read
 
 concurrency:
@@ -14,66 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  cadence:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      should_run: ${{ steps.check.outputs.should_run }}
-    steps:
-      - name: Skip the backup slot after a recent success
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Inspect the trigger-batch job conclusion directly so skipped backup runs
-          # (whose workflow conclusion is still "success") never cause an infinite skip loop.
-          LAST_SUCCESS=""
-          RUN_IDS=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow crawler.yml --status success --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null) || RUN_IDS=""
-          for RUN_ID in $RUN_IDS; do
-            COMPLETED_AT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --jq '.jobs[] | select(.name == "trigger-batch" and .conclusion == "success") | .completed_at' 2>/dev/null | head -n 1) || COMPLETED_AT=""
-            if [ -n "$COMPLETED_AT" ]; then
-              LAST_SUCCESS="$COMPLETED_AT"
-              break
-            fi
-          done
-          if [ -n "$LAST_SUCCESS" ]; then
-            AGE=$(( $(date -u +%s) - $(date -u -d "$LAST_SUCCESS" +%s) ))
-            if [ "$AGE" -ge 0 ] && [ "$AGE" -lt 2700 ]; then
-              echo "A crawler trigger-batch job succeeded ${AGE}s ago; skipping this backup slot."
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "should_run=true" >> "$GITHUB_OUTPUT"
-
   trigger-batch:
-    needs: cadence
-    if: needs.cadence.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     steps:
-      - name: Phase 1 - Wake-up Ping
+      - name: Trigger Crawler Batch
         env:
-          RENDER_URL: ${{ secrets.RENDER_URL }}
-        run: |
-          echo "Waking up Render server at $RENDER_URL/ping"
-          # 10秒おきに最大6回(約1分)ポーリングして200 OKを待つ
-          for i in {1..6}; do
-            STATUS=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" "$RENDER_URL/ping" || echo "000")
-            if [ "$STATUS" -eq 200 ]; then
-              echo "Server is awake (200 OK)!"
-              break
-            fi
-            echo "Server returned $STATUS. Waiting 10 seconds... (Attempt $i/6)"
-            sleep 10
-          done
-          
-      - name: Phase 2 - Trigger Batch
-        env:
+          # Secret name is kept as RENDER_URL for backward compatibility (points to Cloud Run)
           RENDER_URL: ${{ secrets.RENDER_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
@@ -96,44 +42,3 @@ jobs:
           echo "Unexpected batch status: $STATUS"
           cat "$STATUS_FILE"
           exit 1
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: pip install -r backend/requirements.txt
-
-      - name: Restore encrypted history input
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .analytics-cache/history.bin
-          key: analytics-history-v1-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: analytics-history-v1-${{ runner.os }}-${{ github.ref_name }}-
-
-      - name: Aggregate the saved battles
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          ANALYTICS_HISTORY_CACHE: ${{ github.workspace }}/.analytics-cache/history.bin
-        working-directory: backend
-        run: python app/scripts/daily_calc.py
-
-      - name: Save encrypted history input
-        if: always() && hashFiles('.analytics-cache/history.bin') != ''
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .analytics-cache/history.bin
-          key: analytics-history-v1-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Refresh the live Tier cache
-        env:
-          RENDER_URL: ${{ secrets.RENDER_URL }}
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: |
-          curl --fail --show-error --silent --max-time 30 --retry 3 -X POST "$RENDER_URL/meta/clear-cache" -H "cron-secret: $CRON_SECRET"

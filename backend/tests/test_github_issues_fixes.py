@@ -355,11 +355,11 @@ def test_retry_delay_bounds_integer_and_http_date_values():
 
 
 def test_workflows_have_permissions_concurrency_and_cache_clear():
-    for name in ("daily-calc.yml", "weekly-calc.yml", "db-cleanup.yml"):
+    for name in ("crawler.yml", "daily-calc.yml", "db-cleanup.yml", "sync-brawler-catalog.yml"):
         content = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
         assert "permissions:\n  contents: read" in content
         assert "concurrency:" in content
         assert "cancel-in-progress: false" in content
 
-    weekly = (REPO_ROOT / ".github" / "workflows" / "weekly-calc.yml").read_text(encoding="utf-8")
-    assert "/meta/clear-cache" in weekly
+    daily = (REPO_ROOT / ".github" / "workflows" / "daily-calc.yml").read_text(encoding="utf-8")
+    assert "/meta/clear-cache" in daily

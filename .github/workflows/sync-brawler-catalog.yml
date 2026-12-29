@@ -2,7 +2,7 @@ name: Sync Brawler Catalog
 
 on:
   schedule:
-    - cron: '0 3 * * *' # Daily at 12:00 PM JST
+    - cron: '0 3 * * 2,5' # Twice a week (Tue & Fri at 12:00 PM JST)
   workflow_dispatch:
 
 permissions:
@@ -18,9 +18,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-    env:
-      # secrets.* cannot be used in an `if:` condition, so expose it as an env var for the check below.
-      RENDER_URL: ${{ secrets.RENDER_URL }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,20 +27,10 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
 
       - name: Install dependencies
         run: pip install -r backend/requirements.txt
-
-      - name: Wake Render API if configured
-        if: ${{ env.RENDER_URL != '' }}
-        run: |
-          for i in {1..6}; do
-            STATUS=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" "$RENDER_URL/ping" || echo "000")
-            if [ "$STATUS" -eq 200 ]; then
-              break
-            fi
-            sleep 10
-          done
 
       - name: Sync backend and frontend brawler catalog seeds
         env:
