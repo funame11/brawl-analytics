@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 import os
+import time as time_module
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -15,6 +16,11 @@ from app.services.db_reads import execute_read
 
 logger = logging.getLogger(__name__)
 FORMAT = b'brawl-history-v1\0'
+ANALYTICS_DAY_PAGE_COLUMNS = (
+    'match_id,player_tag,match_at,mode,map_id,result,hero_used,'
+    'allies,opponents,match_type,battle_uid'
+)
+_TIMEOUT_RETRY_DELAYS = (1.0, 2.0)
 
 
 def _utc(value):
@@ -27,6 +33,20 @@ def _postgrest_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _is_missing_rpc(exc: Exception) -> bool:
+    if str(getattr(exc, 'code', None)) in ('PGRST202', '404'):
+        return True
+    text = str(exc)
+    return 'PGRST202' in text or ('analytics_history_day_page' in text and 'not found' in text.lower())
+
+
+def _is_statement_timeout(exc: Exception) -> bool:
+    if str(getattr(exc, 'code', None)) == '57014':
+        return True
+    text = str(exc)
+    return '57014' in text or 'statement timeout' in text.lower()
+
+
 class HistoryChanged(RuntimeError):
     """Never publish input that changed while its partitions were being read."""
 
@@ -36,6 +56,7 @@ class HistoryCache:
         self.path = Path(path)
         self.columns = columns
         self.page_size = page_size
+        self._use_day_page_rpc = (columns == ANALYTICS_DAY_PAGE_COLUMNS)
         self.aad = FORMAT + project.encode() + b'\0' + columns.encode()
         key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
                    info=self.aad).derive(secret.encode())
@@ -98,6 +119,35 @@ class HistoryCache:
                 raise ValueError('Invalid history revision')
         return days
 
+    def _query_day_page(self, client, start: datetime, end: datetime, last_cursor: tuple[str, str] | None):
+        if self._use_day_page_rpc and hasattr(client, 'rpc'):
+            params = {
+                'p_start': start.replace(tzinfo=None).isoformat(),
+                'p_end': end.replace(tzinfo=None).isoformat(),
+                'p_after_at': last_cursor[0] if last_cursor is not None else None,
+                'p_after_id': last_cursor[1] if last_cursor is not None else None,
+                'p_limit': self.page_size,
+            }
+            try:
+                return execute_read(client.rpc('analytics_history_day_page', params)).data or []
+            except Exception as exc:
+                if not _is_missing_rpc(exc):
+                    raise
+                logger.info('analytics_history_day_page RPC unavailable; falling back to table pagination')
+                self._use_day_page_rpc = False
+
+        lower_bound = last_cursor[0] if last_cursor is not None else start.isoformat()
+        query = (client.table('match_raw_history').select(self.columns)
+                 .gte('match_at', lower_bound).lt('match_at', end.isoformat())
+                 .order('match_at').order('match_id').limit(self.page_size))
+        if last_cursor is not None:
+            last_at, last_id = last_cursor
+            query = query.or_(
+                f'match_at.gt.{_postgrest_quote(last_at)},'
+                f'match_id.gt.{_postgrest_quote(last_id)}'
+            )
+        return execute_read(query).data or []
+
     def _read_day(self, client, day):
         start = datetime.combine(date.fromisoformat(day), time(), timezone.utc)
         end = start + timedelta(days=1)
@@ -105,17 +155,20 @@ class HistoryCache:
         last_cursor: tuple[str, str] | None = None
         seen_cursors: set[tuple[str, str]] = set()
         while True:
-            lower_bound = last_cursor[0] if last_cursor is not None else start.isoformat()
-            query = (client.table('match_raw_history').select(self.columns)
-                     .gte('match_at', lower_bound).lt('match_at', end.isoformat())
-                     .order('match_at').order('match_id').limit(self.page_size))
-            if last_cursor is not None:
-                last_at, last_id = last_cursor
-                query = query.or_(
-                    f'match_at.gt.{_postgrest_quote(last_at)},'
-                    f'match_id.gt.{_postgrest_quote(last_id)}'
-                )
-            page = execute_read(query).data
+            page = None
+            for attempt in range(len(_TIMEOUT_RETRY_DELAYS) + 1):
+                try:
+                    page = self._query_day_page(client, start, end, last_cursor)
+                    break
+                except Exception as exc:
+                    if not _is_statement_timeout(exc) or attempt >= len(_TIMEOUT_RETRY_DELAYS):
+                        raise
+                    delay = _TIMEOUT_RETRY_DELAYS[attempt]
+                    logger.warning(
+                        'History day %s page timed out; retrying in %.1fs (%s/%s)',
+                        day, delay, attempt + 1, len(_TIMEOUT_RETRY_DELAYS),
+                    )
+                    time_module.sleep(delay)
             rows.extend(page)
             if len(page) < self.page_size:
                 return rows

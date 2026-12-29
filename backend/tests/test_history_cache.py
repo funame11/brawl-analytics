@@ -26,7 +26,7 @@ def observation(number, days=1, **changes):
 
 
 class Source:
-    def __init__(self, rows):
+    def __init__(self, rows, *, use_day_page_rpc=False):
         self.rows = rows
         self.days = {r['match_at'][:10]: '1' for r in rows}
         self.requests = []
@@ -34,6 +34,7 @@ class Source:
         self.after_read = None
         self.churn = False
         self.missing_manifest = False
+        self.use_day_page_rpc = use_day_page_rpc
         self.rank = 13
         self.snapshots = []
 
@@ -48,6 +49,25 @@ class Source:
         elif request.url.path.endswith('/rpc/replace_analytics_snapshot'):
             self.snapshots.append(json.loads(request.content))
             data = None
+        elif request.url.path.endswith('/rpc/analytics_history_day_page'):
+            if not self.use_day_page_rpc:
+                return httpx.Response(404, json={'code': 'PGRST202', 'message': 'missing function', 'details': None, 'hint': None})
+            body = json.loads(request.content)
+            rows = deepcopy(self.rows)
+            p_start = _utc(body['p_start'])
+            p_end = _utc(body['p_end'])
+            p_after_at = _utc(body['p_after_at']) if body.get('p_after_at') else None
+            p_after_id = body.get('p_after_id') or ''
+            p_limit = int(body.get('p_limit', 1000))
+            lower = p_after_at if p_after_at is not None else p_start
+            rows = [r for r in rows if _utc(r['match_at']) >= lower and _utc(r['match_at']) < p_end]
+            if p_after_at is not None:
+                rows = [r for r in rows if _utc(r['match_at']) > p_after_at or r['match_id'] > p_after_id]
+            rows.sort(key=lambda r: (_utc(r['match_at']), r['match_id']))
+            data = rows[:p_limit]
+            if self.after_read:
+                callback, self.after_read = self.after_read, None
+                callback()
         elif request.url.path.endswith('/rpc/analytics_history_manifest'):
             if self.missing_manifest:
                 return httpx.Response(404, json={'code': 'PGRST202', 'message': 'missing function'})
@@ -297,3 +317,37 @@ def test_interrupted_manifest_does_not_force_full_history_download(tmp_path):
         assert cache(tmp_path).fetch(db, cutoff) == source.rows
     assert len(attempts) == 3  # One failed manifest and the two successful checks.
     assert all('/rpc/' in r.url.path for r in source.requests)
+
+
+def test_day_page_rpc_paginates_and_retries_transient_statement_timeout(tmp_path, monkeypatch):
+    base = NOW - timedelta(days=1)
+    rows = [
+        observation(0, match_at=(base - timedelta(minutes=2)).isoformat()),
+        observation(1, match_at=(base - timedelta(minutes=1)).isoformat()),
+        observation(2, match_at=(base - timedelta(minutes=1)).isoformat()),
+        observation(3, match_at=base.isoformat()),
+    ]
+    source = Source(rows, use_day_page_rpc=True)
+    monkeypatch.setattr('app.services.history_cache._TIMEOUT_RETRY_DELAYS', (0.0, 0.0))
+    rpc_calls = 0
+
+    def handler(request):
+        nonlocal rpc_calls
+        if request.url.path.endswith('/rpc/analytics_history_day_page'):
+            rpc_calls += 1
+            if rpc_calls == 2:
+                return httpx.Response(500, json={
+                    'code': '57014',
+                    'message': 'canceling statement due to statement timeout',
+                    'details': None,
+                    'hint': None,
+                })
+        return source.handler(request)
+
+    with SyncPostgrestClient('https://example.test/rest/v1',
+                            http_client=httpx.Client(transport=httpx.MockTransport(handler))) as db:
+        actual = cache(tmp_path, page_size=2).fetch(db, NOW - timedelta(days=60))
+    assert actual == source.expected(NOW - timedelta(days=60))
+    # 3 pages (2 + 2 + 0) plus 1 retried timeout = 4 RPC calls, zero fallback table reads.
+    assert rpc_calls == 4
+    assert not any(r.url.path.endswith('/match_raw_history') for r in source.requests)
